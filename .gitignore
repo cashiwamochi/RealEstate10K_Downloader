@@ -7,4 +7,10 @@ compute_size.py
 
 *.png
 *.txt
+!requirements*.txt
+failed_videos_*.jsonl
+__pycache__/
+.venv/
+.pytest_cache/
+.ruff_cache/
 *.mp4

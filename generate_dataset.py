@@ -1,205 +1,206 @@
-import os
-import sys
-import glob
+"""Download RealEstate10K videos and extract the requested PNG frames."""
+
+import argparse
+import json
+import math
+import shutil
 import subprocess
-import datetime
+import sys
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from skimage import io
-from scipy.misc import imresize
-
-from multiprocessing import Pool
-from pytube import YouTube
-from time import sleep
-
-class Data:
-    def __init__(self, url, seqname, list_timestamps):
-        self.url = url
-        self.list_seqnames = []
-        self.list_list_timestamps = []
-
-        self.list_seqnames.append(seqname)
-        self.list_list_timestamps.append(list_timestamps)
-
-    def add(self, seqname, list_timestamps):
-        self.list_seqnames.append(seqname)
-        self.list_list_timestamps.append(list_timestamps)
-
-    def __len__(self):
-        return len(self.list_seqnames)
+from frames import FrameSet
+from video_source import download, youtube_id
 
 
-def process(data, seq_id, videoname, output_root):
-    seqname = data.list_seqnames[seq_id]
-    if not os.path.exists(output_root + seqname):
-        os.makedirs(output_root + seqname)
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("split", choices=("test", "train"))
+    parser.add_argument(
+        "--data-root",
+        type=Path,
+        default=Path("RealEstate10K"),
+        help="directory containing test/ and train/",
+    )
+    parser.add_argument(
+        "--output-root",
+        type=Path,
+        default=Path("dataset"),
+        help="output directory (default: dataset)",
+    )
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--sequence", help="one sequence ID, without .txt")
+    selection.add_argument("--limit", type=int, help="first N sequences in filename order")
+    parser.add_argument("--video", type=Path, help="use a local video for --sequence")
+    parser.add_argument("--ffmpeg", default="ffmpeg", help="FFmpeg executable name or path")
+    args = parser.parse_args(argv)
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be positive")
+    if args.video is not None:
+        if not args.sequence:
+            parser.error("--video requires --sequence")
+        if not args.video.is_file():
+            parser.error(f"Local video not found: {args.video}")
+        args.video = args.video.resolve()
+    if not shutil.which(args.ffmpeg):
+        parser.error(f"FFmpeg not found: {args.ffmpeg}. Install it or pass --ffmpeg PATH")
+    folder = args.data_root / args.split
+    if not folder.is_dir():
+        parser.error(f"Missing input folder: {folder}. Check --data-root and the extracted archive")
+    if args.sequence is not None:
+        if (
+            not args.sequence
+            or args.sequence in {".", ".."}
+            or any(c in args.sequence for c in "/\\:")
+        ):
+            parser.error("--sequence must be a sequence ID, not a path")
+        path = folder / f"{args.sequence}.txt"
+        if not path.is_file():
+            parser.error(f"Sequence not found: {path}")
+        args.files = [path]
     else:
-        print("[INFO] Something Wrong, stop process")
-        return True
-
-    list_str_timestamps = []
-    for timestamp in data.list_list_timestamps[seq_id]:
-        timestamp = int(timestamp/1000) 
-        str_hour = str(int(timestamp/3600000)).zfill(2)
-        str_min = str(int(int(timestamp%3600000)/60000)).zfill(2)
-        str_sec = str(int(int(int(timestamp%3600000)%60000)/1000)).zfill(2)
-        str_mill = str(int(int(int(timestamp%3600000)%60000)%1000)).zfill(3)
-        _str_timestamp = str_hour+":"+str_min+":"+str_sec+"."+str_mill
-        list_str_timestamps.append(_str_timestamp)
-
-    # extract frames from a video
-    for idx, str_timestamp in enumerate(list_str_timestamps):
-        command = 'ffmpeg -ss '+str_timestamp+' -i '+videoname+' -vframes 1 -f image2 '+output_root+seqname+'/'+str(data.list_list_timestamps[seq_id][idx])+'.png'
-        # print("current command is {}".format(command))
-        os.system(command)
-
-    png_list = glob.glob(output_root+"/"+seqname+"/*.png")
-
-    for pngname in png_list:
-        image = io.imread(pngname)
-        if int(image.shape[1]/2) < 500:
-            break
-        image = imresize(image, (int(image.shape[0]/2), int(image.shape[1]/2)), interp='bilinear')
-        io.imsave(pngname, image)
-        
-        # In my case, the same issue happened.
-        # https://github.com/skvark/opencv-python/issues/69
-        # img = cv2.imread(pngname, 1)
-        # if int(img.shape[1]/2) < 500:
-        #     break
-        # img = cv2.resize(img, (int(img.shape[1]/2), int(img.shape[0]/2)))
-        # cv2.imwrite(pngname, img)
-
-    return False
-
-def wrap_process(list_args):
-    return process(*list_args)
-
-class DataDownloader:
-    def __init__ (self, dataroot, mode='test'):
-        print("[INFO] Loading data list ... ",end='')
-        self.dataroot = dataroot
-        self.list_seqnames = sorted(glob.glob(dataroot + '/*.txt'))
-        self.output_root = './dataset/' + mode + '/'
-        self.mode =  mode
-
-        self.isDone = False
-        if not os.path.exists(self.output_root):
-            os.makedirs(self.output_root)
-        else:
-            print("[INFO] The output dir has already existed.")
-            self.isDone = True
-
-        self.list_data = []
-        if not self.isDone:
-            for txt_file in self.list_seqnames:
-                dir_name = txt_file.split('/')[-1]
-                seq_name = dir_name.split('.')[0]
-
-                # extract info from txt
-                seq_file = open(txt_file, "r")
-                lines = seq_file.readlines()
-                youtube_url = ""
-                list_timestamps= []
-                for idx, line in enumerate(lines):
-                    if idx == 0:
-                        youtube_url = line.strip()
-                    else:
-                        timestamp = int(line.split(' ')[0])
-                        list_timestamps.append(timestamp)
-                seq_file.close()
-
-                isRegistered = False
-                for i in range(len(self.list_data)):
-                    if youtube_url == self.list_data[i].url:
-                        isRegistered = True
-                        self.list_data[i].add(seq_name, list_timestamps)
-                    else:
-                        pass
-
-                if not isRegistered:
-                    self.list_data.append(Data(youtube_url, seq_name, list_timestamps))
-
-            # self.list_data.reverse()
-            print(" Done! ")
-            print("[INFO] {} movies are used in {} mode".format(len(self.list_data), self.mode))
+        args.files = sorted(folder.glob("*.txt"))[: args.limit]
+        if not args.files:
+            parser.error(f"No .txt sequences in {folder}")
+    return args
 
 
-    def Run(self):
-        print("[INFO] Start downloading {} movies".format(len(self.list_data)))
-
-        for global_count, data in enumerate(self.list_data):
-            print("[INFO] Downloading {} ".format(data.url))
-            try :
-                # sometimes this fails because of known issues of pytube and unknown factors
-                yt = YouTube(data.url)
-                stream = yt.streams.first()
-                stream.download('./','current_'+mode)
-            except :
-                failure_log = open('failed_videos_'+mode+'.txt', 'a')
-                for seqname in data.list_seqnames:
-                    failure_log.writelines(seqname + '\n')
-                failure_log.close()
+def read_timestamps(path: Path, video_id: str) -> list[int]:
+    timestamps = []
+    with path.open(encoding="utf-8-sig") as stream:
+        if youtube_id(stream.readline().strip()) != video_id:
+            raise ValueError("Video URL changed after indexing")
+        for number, line in enumerate(stream, 2):
+            fields = line.split()
+            if not fields:
                 continue
+            if len(fields) != 19 or not fields[0].isdecimal():
+                raise ValueError(f"Line {number}: expected a non-negative timestamp and 18 numbers")
+            try:
+                finite = all(math.isfinite(float(x)) for x in fields[1:])
+            except ValueError as exc:
+                raise ValueError(f"Line {number}: invalid number") from exc
+            if not finite:
+                raise ValueError(f"Line {number}: non-finite camera parameter")
+            timestamps.append(int(fields[0]))
+    if not timestamps:
+        raise ValueError("No frame timestamps")
+    if len(timestamps) != len(set(timestamps)):
+        raise ValueError("Duplicate frame timestamp")
+    return timestamps
 
-            sleep(1)
 
-            videoname_candinate_list = glob.glob('./*')
-            for videoname_candinate in videoname_candinate_list:
-                if videoname_candinate.split('.')[-2] == '/current_'+mode:
-                    videoname = videoname_candinate
+@dataclass
+class Report:
+    split: str
+    succeeded: int = 0
+    skipped: int = 0
+    failed: int = 0
 
-            if len(data) == 1: # len(data) is len(data.list_seqnames)
-                process(data, 0, videoname, self.output_root)
+    def failure(self, sequence, video_id, stage, error, timestamp_us=None):
+        self.failed += 1
+        item = {
+            "sequence": sequence,
+            "video_id": video_id,
+            "stage": stage,
+            "timestamp_us": timestamp_us,
+            "reason": str(error),
+        }
+        print(f"Failed: {json.dumps(item)}", file=sys.stderr)
+        # Append immediately so even an interrupted run leaves a failure history.
+        with open(f"failed_videos_{self.split}.txt", "a", encoding="utf-8") as file:
+            print(sequence, file=file)
+        with open(f"failed_videos_{self.split}.jsonl", "a", encoding="utf-8") as file:
+            print(json.dumps(item), file=file)
+
+
+def group_by_video(files, report):
+    # Hold only paths in memory across the split, not millions of timestamps.
+    groups = defaultdict(list)
+    for path in files:
+        try:
+            if path.stem in {".", ".."}:
+                raise ValueError("Invalid sequence ID")
+            with path.open(encoding="utf-8-sig") as stream:
+                video_id = youtube_id(stream.readline().strip())
+        except (OSError, ValueError) as exc:
+            report.failure(path.stem, None, "input", exc)
+            continue
+        groups[video_id].append(path)
+    return groups
+
+
+def process_group(args, video_id, paths, report):
+    source = {"video_id": video_id}
+    if args.video:
+        stat = args.video.stat()
+        source.update(local=str(args.video), bytes=stat.st_size, modified_ns=stat.st_mtime_ns)
+
+    jobs = []
+    for path in paths:
+        sequence = path.stem
+        frames = FrameSet(
+            args.output_root / args.split / sequence,
+            args.output_root / ".realestate10k" / args.split / f"{sequence}.json",
+            source,
+        )
+        try:
+            timestamps = read_timestamps(path, video_id)
+        except (OSError, ValueError) as exc:
+            report.failure(sequence, video_id, "input", exc)
+            continue
+        try:
+            pending = frames.pending(timestamps)
+        except (OSError, ValueError) as exc:
+            report.failure(sequence, video_id, "validation", exc)
+            continue
+        if pending:
+            jobs.append((frames, pending))
+        else:
+            report.skipped += 1
+    if not jobs:
+        return
+
+    with TemporaryDirectory(prefix="re10k-") as temp:
+        try:
+            video = args.video or download(video_id, Path(temp))
+        except (OSError, RuntimeError, ValueError) as exc:
+            for frames, _ in jobs:
+                report.failure(frames.directory.name, video_id, "download", exc)
+            return
+
+        for frames, pending in jobs:
+            sequence = frames.directory.name
+            print(f"Extracting {sequence}: {len(pending)} frames", flush=True)
+            for timestamp in pending:
+                try:
+                    frames.write(args.ffmpeg, video, timestamp)
+                except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+                    report.failure(sequence, video_id, "extract", exc, timestamp)
+                    break
             else:
-                with Pool(processes=4) as pool:
-                    pool.map(wrap_process, [(data, seq_id, videoname, self.output_root) for seq_id in range(len(data))])
-                # list_flags = joblib.Parallel(n_jobs=4,backend="multiprocessing")([joblib.delayed(process)(data, seq_id, videoname, self.output_root) for seq_id in range(len(data))])
+                report.succeeded += 1
 
-            # remove videos
-            command = "rm " + videoname 
-            os.system(command)
 
-            if self.isDone:
-                return False
+def main(argv=None):
+    args = parse_args(argv)
+    report = Report(args.split)
+    try:
+        groups = group_by_video(args.files, report)
+        print(f"Selected {len(args.files)} sequences from {len(groups)} videos", flush=True)
+        for video_id, paths in groups.items():
+            process_group(args, video_id, paths, report)
+    except KeyboardInterrupt:
+        print("Interrupted. Rerun the same command to resume.", file=sys.stderr)
+        return 130
+    except OSError as exc:
+        print(f"Cannot continue: {exc}", file=sys.stderr)
+        return 1
+    print(f"Summary: succeeded={report.succeeded} skipped={report.skipped} failed={report.failed}")
+    return 1 if report.failed else 0
 
-        return True
-
-    def Show(self):
-        print("########################################")
-        global_count = 0
-        for data in self.list_data:
-            print(" URL : {}".format(data.url))
-            for idx in range(len(data)):
-                print(" SEQ_{} : {}".format(idx, data.list_seqnames[idx]))
-                print(" LEN_{} : {}".format(idx, len(data.list_list_timestamps[idx])))
-                global_count = global_count + 1
-            print("----------------------------------------")
-
-        print("TOTAL : {} sequnces".format(global_count))
 
 if __name__ == "__main__":
-
-    if len(sys.argv) != 2:
-        print("usage: this.py [test or train]")
-        quit()
-
-    if sys.argv[1] == "test":
-        mode = "test"
-    elif sys.argv[1] == "train":
-        mode = "train"
-    else:
-        print("invalid mode")
-        quit()
-
-    dataroot = "./RealEstate10K/" + mode
-    downloader = DataDownloader(dataroot, mode)
-
-    downloader.Show()
-    isOK = downloader.Run()
-
-    if isOK:
-        print("Done!")
-    else:
-        print("Failed")
-
-
+    sys.exit(main())
