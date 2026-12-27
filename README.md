@@ -70,11 +70,3 @@ Install the viewer dependencies separately. Open3D requires a graphical desktop.
 python -m pip install -r requirements-visualizer.txt
 python vizualizer.py RealEstate10K/test/0c4c5d5f751aabf5.txt
 ```
-
-## Tests
-
-```sh
-python -m unittest discover -s tests -v
-```
-
-Tests use generated videos, temporary directories and a simulated downloader. Put FFmpeg on PATH. Viewer tests run when their optional dependencies are installed. The single-sequence example above is a separate live check.

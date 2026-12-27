@@ -11,6 +11,5 @@ compute_size.py
 failed_videos_*.jsonl
 __pycache__/
 .venv/
-.pytest_cache/
 .ruff_cache/
 *.mp4
